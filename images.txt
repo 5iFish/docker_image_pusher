@@ -8,8 +8,8 @@
 seakee/cpa-manager-plus:latest
 eceasy/cli-proxy-api:latest
 ghcr.io/willxup/cpa-usage-keeper:latest
-pypiserver/pypiserver:v2.4.2
---platform=linux/arm64 pypiserver/pypiserver:v2.4.2
+#pypiserver/pypiserver:v2.4.2
+--platform=linux/arm64 #pypiserver/pypiserver:v2.4.2
 
 #milvusdb/milvus:v2.6.18
 #testcontainers/ryuk:0.8.1
