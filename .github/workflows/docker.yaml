@@ -27,35 +27,40 @@ jobs:
         df -hT
         echo "=============================================================================="
 
-    # 增加可用磁盘空间
+    # 在挂载镜像存储目录前停止服务，避免正在使用的存储被覆盖
+    - name: Stop Docker and containerd
+      run: |
+        sudo systemctl stop docker.socket docker.service
+        sudo systemctl stop containerd.service
+
+    # Docker Engine 29 默认使用 containerd 镜像存储。
+    # 将 Docker 和 containerd 的数据目录放在同一扩容卷，同时保留根分区空间。
     - name: Maximize build space
       uses: easimon/maximize-build-space@master
       with:
-
-        root-reserve-mb: 2048
+        root-reserve-mb: 8192
         swap-size-mb: 128
         remove-dotnet: 'true'
         remove-haskell: 'true'
-        # 如果空间还是不够用，可以把以下开启，清理出更多空间
-        # remove-android: 'true'
-        # remove-codeql: 'true'
-        build-mount-path: '/var/lib/docker/'
+        build-mount-path: '/var/lib/docker-storage'
+        build-mount-path-ownership: 'root:root'
 
-    - name: Restart docker
-      run: sudo service docker restart
-
-    - name: Free up disk space complete
+    - name: Mount Docker and containerd storage
       run: |
-        echo "Free up disk space complete"
-        echo "=============================================================================="
-        df -hT
-        echo "=============================================================================="
+        sudo mkdir -p /var/lib/docker-storage/docker /var/lib/docker-storage/containerd
+        sudo mkdir -p /var/lib/docker /var/lib/containerd
+        sudo mount --bind /var/lib/docker-storage/docker /var/lib/docker
+        sudo mount --bind /var/lib/docker-storage/containerd /var/lib/containerd
+        sudo systemctl start containerd.service
+        sudo systemctl start docker.service
+
+    - name: Verify Docker and disk space
+      run: |
+        df -hT / /var/lib/docker /var/lib/containerd
+        docker info --format 'Storage driver: {{.Driver}}; Docker root: {{.DockerRootDir}}'
 
     - name: Checkout Code
       uses: actions/checkout@v4
-
-    - name: Docker Setup Buildx
-      uses: docker/setup-buildx-action@v3
 
     - name: Build and push image Aliyun
       run: |
