@@ -64,13 +64,38 @@ jobs:
 
     - name: Build and push image Aliyun
       run: |
-        docker login -u $ALIYUN_REGISTRY_USER -p $ALIYUN_REGISTRY_PASSWORD $ALIYUN_REGISTRY
+        # 网络操作最多尝试 4 次，间隔 5、10、20 秒。
+        retry() {
+            local attempt=1 delay=5 rc
+            while true; do
+                if "$@"; then
+                    return 0
+                else
+                    rc=$?
+                fi
+                if (( attempt >= 4 )); then
+                    return "$rc"
+                fi
+                echo "::warning::Command failed (attempt $attempt/4, exit $rc); retrying in ${delay}s"
+                sleep "$delay"
+                attempt=$((attempt + 1))
+                delay=$((delay * 2))
+            done
+        }
+
+        docker_login() {
+            printf '%s\n' "$ALIYUN_REGISTRY_PASSWORD" | docker login --username "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
+        }
+
+        retry docker_login
+        declare -a failed_images=()
+        declare -a synced_images=()
         # 数据预处理,判断镜像是否重名
         declare -A duplicate_images
         declare -A temp_map
         while IFS= read -r line || [ -n "$line" ]; do
             # 忽略空行与注释
-            [[ -z "$line" ]] && continue
+            [[ "$line" =~ ^[[:space:]]*$ ]] && continue
             if echo "$line" | grep -q '^\s*#'; then
                 continue
             fi
@@ -109,13 +134,18 @@ jobs:
         
         while IFS= read -r line || [ -n "$line" ]; do
             # 忽略空行与注释
-            [[ -z "$line" ]] && continue
+            [[ "$line" =~ ^[[:space:]]*$ ]] && continue
             if echo "$line" | grep -q '^\s*#'; then
                 continue
             fi
         
             echo "docker pull $line"
-            docker pull $line
+            read -r -a pull_args <<< "$line"
+            if ! retry docker pull "${pull_args[@]}"; then
+                echo "::error::Failed to pull $line after 4 attempts"
+                failed_images+=("$line (pull failed)")
+                continue
+            fi
             platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
             echo "platform is $platform"
             # 如果存在架构信息 将架构信息拼到镜像名称前面
@@ -155,18 +185,46 @@ jobs:
             fi
             new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$n_image_name_tag"
             echo "docker tag $image $new_image"
-            docker tag $image $new_image
+            if ! docker tag "$image" "$new_image"; then
+                echo "::error::Failed to tag $line"
+                failed_images+=("$line (tag failed)")
+                docker rmi "$image" || echo "::warning::Failed to clean up source image $image"
+                continue
+            fi
             echo "docker push $new_image"
-            docker push $new_image
+            if retry docker push "$new_image"; then
+                synced_images+=("$line")
+            else
+                echo "::error::Failed to push $line after 4 attempts"
+                failed_images+=("$line (push failed)")
+            fi
             echo "开始清理磁盘空间"
             echo "=============================================================================="
             df -hT
             echo "=============================================================================="
-            docker rmi $image
-            docker rmi $new_image
+            docker rmi "$image" || echo "::warning::Failed to clean up source image $image"
+            docker rmi "$new_image" || echo "::warning::Failed to clean up target image for $line"
             echo "磁盘空间清理完毕"
             echo "=============================================================================="
             df -hT
             echo "=============================================================================="     
             
         done < images.txt
+
+        # 所有镜像均尝试同步后，汇总结果；任何镜像最终失败仍返回非零状态。
+        {
+            echo "## Docker image sync"
+            echo "Succeeded: ${#synced_images[@]}"
+            echo "Failed: ${#failed_images[@]}"
+            for item in "${synced_images[@]}"; do
+                printf -- '- Success: `%s`\n' "$item"
+            done
+            for item in "${failed_images[@]}"; do
+                printf -- '- Failed: `%s`\n' "$item"
+            done
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        if (( ${#failed_images[@]} > 0 )); then
+            printf 'Failed image: %s\n' "${failed_images[@]}"
+            exit 1
+        fi
